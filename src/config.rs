@@ -214,7 +214,7 @@ impl Default for Translator {
 }
 
 fn default_translator_batch_size() -> usize {
-    3
+    5
 }
 
 fn default_translator_target_language() -> String {

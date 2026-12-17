@@ -34,10 +34,10 @@ docker-compose up -d
 
 请参考 config.toml.example
 
-### `/get` 与 `/translate`（Modal Saber-Translator HQ 翻译）
+### `/get` 与 `/translate`（Modal Saber-Translator 翻译）
 
 - `/get <eh画廊链接>`：公共命令，拉取指定画廊并上传图片到对象存储、生成 Telegraph 链接回复当前消息。管理员触发后会附带「📢 发布到频道 / ❌ 仅保留此处」按钮决定是否推送到频道。
-- `/translate [eh画廊链接]`：公共命令，画廊链接可选；不传链接时默认从群组回复的频道消息中提取画廊链接。会先唤醒冷启动中的 Modal GPU 端 Saber-Translator（高质量 HQ 模式）逐批翻译，上传译图到对象存储后生成标题带 `[ST自动翻译]` 前缀的新 Telegraph 链接；管理员同样可选择是否发布到频道。
+- `/translate [eh画廊链接]`：公共命令，画廊链接可选；不传链接时默认从群组回复的频道消息中提取画廊链接。会先唤醒冷启动中的 Modal GPU 端 Saber-Translator（默认本地 GPU 检测/OCR + 纯文本多页上下文 LLM 翻译 + LaMA 修复），上传译图到对象存储后生成标题带 `[ST自动翻译]` 前缀的新 Telegraph 链接；管理员同样可选择是否发布到频道。
 
 ## 从 exloli 迁移
 

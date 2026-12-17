@@ -24,7 +24,7 @@ use crate::database::{
 use crate::ehentai::{EhClient, EhGallery, EhGalleryUrl, GalleryInfo};
 use crate::s3::S3Uploader;
 use crate::tags::EhTagTransDB;
-use crate::translator::{BatchPageInput, SaberTranslatorClient};
+use crate::translator::{BatchPageInput, ContextPair, SaberTranslatorClient};
 use crate::utils::pad_left;
 
 #[derive(Debug, Clone)]
@@ -155,12 +155,13 @@ impl ExloliUploader {
 
         let mut translated_urls = Vec::with_capacity(total);
         let mut translated_count = 0usize;
+        let mut previous_context: Vec<ContextPair> = Vec::new();
 
         for (chunk_idx, chunk) in source_images.chunks(batch_size).enumerate() {
             let start = chunk_idx * batch_size;
             let end = (start + chunk.len()).min(total);
             on_progress(format!(
-                "🔄 正在使用 Saber-Translator HQ 翻译第 {}-{} / {} 页...",
+                "🔄 正在使用 Saber-Translator 翻译第 {}-{} / {} 页...",
                 start + 1,
                 end,
                 total
@@ -178,9 +179,15 @@ impl ExloliUploader {
                 });
             }
 
-            let outputs = translator.translate_batch(&batch_inputs).await?;
-            let mut output_map =
-                outputs.into_iter().map(|item| (item.index, item)).collect::<HashMap<_, _>>();
+            let batch_result = translator.translate_batch(&batch_inputs, &previous_context).await?;
+            if !batch_result.context_tail.is_empty() {
+                previous_context = batch_result.context_tail;
+            }
+            let mut output_map = batch_result
+                .pages
+                .into_iter()
+                .map(|item| (item.index, item))
+                .collect::<HashMap<_, _>>();
 
             for (offset, img) in chunk.iter().enumerate() {
                 let page_index = start + offset;

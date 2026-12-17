@@ -51,6 +51,18 @@ pub struct TranslatedPageOutput {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextPair {
+    pub source: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchTranslateResult {
+    pub pages: Vec<TranslatedPageOutput>,
+    pub context_tail: Vec<ContextPair>,
+}
+
 #[derive(Debug, Serialize)]
 struct WirePageInput {
     index: usize,
@@ -63,6 +75,8 @@ struct WireBatchRequest<'a> {
     pages: Vec<WirePageInput>,
     target_language: &'a str,
     output_format: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    previous_context: Vec<ContextPair>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +98,8 @@ fn default_ext() -> String {
 #[derive(Debug, Deserialize)]
 struct WireBatchResponse {
     pages: Vec<WirePageOutput>,
+    #[serde(default)]
+    context_tail: Vec<ContextPair>,
     #[serde(default)]
     elapsed_ms: u64,
 }
@@ -183,13 +199,14 @@ impl SaberTranslatorClient {
         }
     }
 
-    /// 发送一批图片到 Modal HQ 端点进行多图上下文翻译
+    /// 发送一批图片到 Modal 端点进行本地 OCR + 多页上下文 LLM 翻译
     pub async fn translate_batch(
         &self,
         pages: &[BatchPageInput],
-    ) -> Result<Vec<TranslatedPageOutput>> {
+        previous_context: &[ContextPair],
+    ) -> Result<BatchTranslateResult> {
         if pages.is_empty() {
-            return Ok(Vec::new());
+            return Ok(BatchTranslateResult { pages: Vec::new(), context_tail: Vec::new() });
         }
         if !self.is_enabled() {
             bail!("翻译服务未启用");
@@ -208,6 +225,7 @@ impl SaberTranslatorClient {
             pages: wire_pages,
             target_language: &self.config.target_language,
             output_format: &self.config.output_format,
+            previous_context: previous_context.to_vec(),
         };
         let timeout = Duration::from_secs(self.config.request_timeout_secs.max(60));
 
@@ -221,8 +239,9 @@ impl SaberTranslatorClient {
                         let parsed: WireBatchResponse =
                             resp.json().await.context("解析 Modal 翻译响应失败")?;
                         info!(
-                            "Modal HQ 批次翻译完成: {} 页, 耗时 {} ms",
+                            "Modal 批次翻译完成: {} 页, 上下文尾句 {}, 耗时 {} ms",
                             parsed.pages.len(),
+                            parsed.context_tail.len(),
                             parsed.elapsed_ms
                         );
                         let mut out = Vec::with_capacity(parsed.pages.len());
@@ -238,7 +257,10 @@ impl SaberTranslatorClient {
                                 bytes,
                             });
                         }
-                        return Ok(out);
+                        return Ok(BatchTranslateResult {
+                            pages: out,
+                            context_tail: parsed.context_tail,
+                        });
                     }
 
                     let body = resp.text().await.unwrap_or_default();
