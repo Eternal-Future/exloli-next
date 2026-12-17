@@ -1,7 +1,7 @@
 version: "3.3"
 services:
   exloli:
-    image: "aloxaf/exloli-next:latest"
+    image: "ghcr.io/eternal-future/exloli-next:latest"
     container_name: exloli
     volumes:
       - ./:/app
