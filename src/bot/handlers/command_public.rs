@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use rand::prelude::*;
@@ -6,7 +7,7 @@ use reqwest::Url;
 use teloxide::dispatching::DpHandlerDescription;
 use teloxide::dptree::case;
 use teloxide::prelude::*;
-use teloxide::types::InputFile;
+use teloxide::types::{InputFile, MessageId};
 use teloxide::utils::command::BotCommands;
 use teloxide::utils::html::{code_inline, escape};
 use tokio::sync::Mutex;
@@ -68,6 +69,44 @@ async fn cmd_upload(
     Ok(())
 }
 
+#[derive(Clone)]
+struct ProgressReporter {
+    bot: Bot,
+    chat_id: ChatId,
+    msg_id: MessageId,
+    state: Arc<Mutex<(String, Option<Instant>)>>,
+}
+
+impl ProgressReporter {
+    fn new(bot: Bot, chat_id: ChatId, msg_id: MessageId) -> Self {
+        Self { bot, chat_id, msg_id, state: Arc::new(Mutex::new((String::new(), None))) }
+    }
+
+    async fn report(&self, status: String, force: bool) {
+        const MIN_EDIT_INTERVAL: Duration = Duration::from_millis(2500);
+        {
+            let mut guard = self.state.lock().await;
+            if guard.0 == status {
+                return;
+            }
+            if !force {
+                if let Some(last) = guard.1 {
+                    if last.elapsed() < MIN_EDIT_INTERVAL {
+                        return;
+                    }
+                }
+            }
+            guard.0 = status.clone();
+            guard.1 = Some(Instant::now());
+        }
+        if let Err(err) =
+            self.bot.edit_message_text(self.chat_id, self.msg_id, escape(&status)).await
+        {
+            warn!("更新进度消息失败: {}", err);
+        }
+    }
+}
+
 async fn cmd_get(
     bot: Bot,
     msg: Message,
@@ -79,9 +118,19 @@ async fn cmd_get(
     let user_id = msg.from().context("无法获取发送者信息")?.id;
     info!("{}: /get {}", user_id, gallery);
 
-    let reply = reply_to!(bot, msg, "⏳ 正在获取画廊并上传到对象存储，生成 Telegraph 中……").await?;
+    let reply = reply_to!(bot, msg, "⏳ 正在准备获取画廊……").await?;
+    let reporter = ProgressReporter::new(bot.clone(), msg.chat.id, reply.id);
 
-    match uploader.fetch_and_publish_telegraph(&gallery).await {
+    let result = uploader
+        .fetch_and_publish_telegraph(&gallery, move |status, force| {
+            let reporter = reporter.clone();
+            async move {
+                reporter.report(status, force).await;
+            }
+        })
+        .await;
+
+    match result {
         Ok((eh_gallery, article_url)) => {
             let text =
                 uploader.create_message_text_with_prefix(&eh_gallery, &article_url, None).await?;
@@ -167,29 +216,13 @@ async fn cmd_translate(
     };
 
     let status_msg = reply_to!(bot, msg, "⏳ 正在准备 Saber-Translator 翻译任务……").await?;
-    let last_status = Arc::new(Mutex::new(String::new()));
-
-    let bot_for_progress = bot.clone();
-    let chat_id = msg.chat.id;
-    let status_msg_id = status_msg.id;
-    let last_status_for_progress = last_status.clone();
+    let reporter = ProgressReporter::new(bot.clone(), msg.chat.id, status_msg.id);
 
     let result = uploader
-        .translate_and_publish_telegraph(&gallery_url, &translator, move |status| {
-            let bot = bot_for_progress.clone();
-            let last_status = last_status_for_progress.clone();
+        .translate_and_publish_telegraph(&gallery_url, &translator, move |status, force| {
+            let reporter = reporter.clone();
             async move {
-                let mut guard = last_status.lock().await;
-                if *guard == status {
-                    return;
-                }
-                *guard = status.clone();
-                drop(guard);
-                if let Err(err) =
-                    bot.edit_message_text(chat_id, status_msg_id, escape(&status)).await
-                {
-                    warn!("更新翻译进度消息失败: {}", err);
-                }
+                reporter.report(status, force).await;
             }
         })
         .await;

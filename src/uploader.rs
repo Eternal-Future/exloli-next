@@ -1,7 +1,7 @@
 use std::backtrace::Backtrace;
 use std::collections::HashMap;
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{Datelike, Utc};
@@ -102,19 +102,60 @@ impl ExloliUploader {
         Ok(())
     }
 
-    /// 获取画廊、上传图片到对象存储并发布 Telegraph（不自动发到频道）
-    #[tracing::instrument(skip(self))]
-    pub async fn fetch_and_publish_telegraph(
+    /// 获取画廊、上传图片到对象存储并发布 Telegraph（不自动发到频道），支持实时进度回调
+    #[tracing::instrument(skip(self, on_progress))]
+    pub async fn fetch_and_publish_telegraph<F, Fut>(
         &self,
         gallery_url: &EhGalleryUrl,
-    ) -> Result<(EhGallery, String)> {
+        mut on_progress: F,
+    ) -> Result<(EhGallery, String)>
+    where
+        F: FnMut(String, bool) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        on_progress("🔍 [1/3] 正在获取画廊信息...".to_string(), true).await;
         let gallery = self.ehentai.get_gallery(gallery_url).await?;
-        self.upload_gallery_image(&gallery).await?;
+        let total = gallery.pages.len();
+        on_progress(format!("📥 [2/3] 正在同步画廊图片到对象存储（共 {} 页）...", total), true)
+            .await;
+
+        {
+            let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
+            let upload_fut = self.upload_gallery_image_with_progress(&gallery, Some(ptx));
+            tokio::pin!(upload_fut);
+            let mut prx_open = true;
+            loop {
+                tokio::select! {
+                    res = &mut upload_fut => {
+                        res?;
+                        break;
+                    }
+                    maybe_progress = prx.recv(), if prx_open => {
+                        match maybe_progress {
+                            Some((done, total)) => {
+                                let pct = if total == 0 { 100 } else { done * 100 / total };
+                                on_progress(
+                                    format!(
+                                        "📥 [2/3] 正在下载并上传图片到对象存储：{}/{} 页（{}%）...",
+                                        done, total, pct
+                                    ),
+                                    done == total,
+                                )
+                                .await;
+                            }
+                            None => prx_open = false,
+                        }
+                    }
+                }
+            }
+        }
+
+        on_progress("📝 [3/3] 图片处理完成，正在生成 Telegraph 页面...".to_string(), true).await;
         let article = self.publish_telegraph_article(&gallery).await?;
         Ok((gallery, article.url))
     }
 
-    /// 获取画廊并通过 Modal Saber-Translator (HQ) 翻译，上传译图到对象存储并发布新的 Telegraph
+    /// 临时翻译画廊：全程不写入数据库（仅只读复用已有 S3 原图缓存），支持冷启动与逐批实时进度
     #[tracing::instrument(skip(self, translator, on_progress))]
     pub async fn translate_and_publish_telegraph<F, Fut>(
         &self,
@@ -123,28 +164,66 @@ impl ExloliUploader {
         mut on_progress: F,
     ) -> Result<(EhGallery, String, usize)>
     where
-        F: FnMut(String) -> Fut,
+        F: FnMut(String, bool) -> Fut,
         Fut: Future<Output = ()>,
     {
-        on_progress("⏳ 正在唤醒 Modal 翻译服务（冷启动可能需要 1~3 分钟）...".to_string()).await;
-        let wake = translator.wake_up().await?;
-        on_progress(format!(
-            "✅ Modal 服务已就绪（{}，耗时 {} 秒），正在获取画廊信息...",
-            wake.gpu, wake.elapsed_secs
-        ))
+        on_progress(
+            "⏳ [1/4] 正在唤醒 Modal 翻译服务（冷启动可能需要 1~3 分钟）...".to_string(),
+            true,
+        )
+        .await;
+
+        let wake = {
+            let wake_started = Instant::now();
+            let wake_fut = translator.wake_up();
+            tokio::pin!(wake_fut);
+            let mut wake_ticker = time::interval_at(
+                time::Instant::now() + Duration::from_secs(10),
+                Duration::from_secs(10),
+            );
+            loop {
+                tokio::select! {
+                    res = &mut wake_fut => break res?,
+                    _ = wake_ticker.tick() => {
+                        on_progress(
+                            format!(
+                                "⏳ [1/4] 正在冷启动 Modal GPU 并加载模型（已等待 {} 秒）...",
+                                wake_started.elapsed().as_secs()
+                            ),
+                            true,
+                        )
+                        .await;
+                    }
+                }
+            }
+        };
+
+        on_progress(
+            format!(
+                "✅ [1/4] Modal 服务已就绪（{}，耗时 {} 秒）\n🔍 [2/4] 正在获取画廊信息...",
+                wake.gpu, wake.elapsed_secs
+            ),
+            true,
+        )
         .await;
 
         let gallery = self.ehentai.get_gallery(gallery_url).await?;
-        on_progress(format!("📥 正在同步画廊原图到对象存储（共 {} 页）...", gallery.pages.len()))
-            .await;
-        self.upload_gallery_image(&gallery).await?;
-
-        let source_images = ImageEntity::get_by_gallery_id(gallery.url.id()).await?;
-        if source_images.is_empty() {
+        if gallery.pages.is_empty() {
             bail!("画廊中没有可翻译的图片");
         }
 
-        let total = source_images.len();
+        // 只读检查数据库中的已有图片缓存（绝不写入 image / page 表）
+        let mut page_plans = Vec::with_capacity(gallery.pages.len());
+        let mut cached_count = 0usize;
+        for page in &gallery.pages {
+            let cached_url = ImageEntity::get_by_hash(page.hash()).await?.map(|img| img.url());
+            if cached_url.is_some() {
+                cached_count += 1;
+            }
+            page_plans.push((page.clone(), cached_url));
+        }
+
+        let total = page_plans.len();
         let batch_size = translator.batch_size();
         let prefix = translator.s3_prefix();
         let s3 = S3Uploader::new(&self.config.s3)?;
@@ -153,33 +232,149 @@ impl ExloliUploader {
             .connect_timeout(Duration::from_secs(30))
             .build()?;
 
+        on_progress(
+            format!(
+                "📦 [2/4] 画廊共 {} 页（命中原图缓存 {} 页），开始分批翻译（每批 {} 页）...",
+                total, cached_count, batch_size
+            ),
+            true,
+        )
+        .await;
+
         let mut translated_urls = Vec::with_capacity(total);
         let mut translated_count = 0usize;
         let mut previous_context: Vec<ContextPair> = Vec::new();
 
-        for (chunk_idx, chunk) in source_images.chunks(batch_size).enumerate() {
+        for (chunk_idx, chunk) in page_plans.chunks(batch_size).enumerate() {
             let start = chunk_idx * batch_size;
             let end = (start + chunk.len()).min(total);
-            on_progress(format!(
-                "🔄 正在使用 Saber-Translator 翻译第 {}-{} / {} 页...",
-                start + 1,
-                end,
-                total
-            ))
+            let done_before = start;
+            let base_pct = done_before * 100 / total;
+
+            on_progress(
+                format!(
+                    "📥 [3/4] 正在获取第 {}-{} / {} 页原图（总进度 {}%）...",
+                    start + 1,
+                    end,
+                    total,
+                    base_pct
+                ),
+                true,
+            )
             .await;
 
             let mut batch_inputs = Vec::with_capacity(chunk.len());
-            for (offset, img) in chunk.iter().enumerate() {
-                let bytes =
-                    http.get(img.url()).send().await?.error_for_status()?.bytes().await?.to_vec();
-                batch_inputs.push(BatchPageInput {
-                    index: start + offset,
-                    filename: format!("{}.jpg", img.hash),
-                    bytes,
-                });
+            let mut active_meta = Vec::with_capacity(chunk.len());
+
+            for (offset, (page, cached_url)) in chunk.iter().enumerate() {
+                let page_index = start + offset;
+                let (bytes, filename, orig_ext) = if let Some(url) = cached_url {
+                    let bytes =
+                        http.get(url).send().await?.error_for_status()?.bytes().await?.to_vec();
+                    let ext = url
+                        .split('?')
+                        .next()
+                        .unwrap_or(url)
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("jpg")
+                        .to_string();
+                    (bytes, format!("{}.{}", page.hash(), ext), ext)
+                } else {
+                    let (_, img_url) = self.ehentai.get_image_url(page).await?;
+                    let ext = img_url
+                        .split('?')
+                        .next()
+                        .unwrap_or(&img_url)
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("jpg")
+                        .to_string();
+                    if ext.eq_ignore_ascii_case("gif") {
+                        debug!("跳过 GIF 页面: {}", page.page());
+                        continue;
+                    }
+                    let bytes = http
+                        .get(&img_url)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .bytes()
+                        .await?
+                        .to_vec();
+                    (bytes, format!("{}.{}", page.hash(), ext), ext)
+                };
+
+                batch_inputs.push(BatchPageInput { index: page_index, filename, bytes });
+                active_meta.push((
+                    page_index,
+                    page.hash().to_string(),
+                    cached_url.clone(),
+                    orig_ext,
+                ));
+
+                if offset + 1 < chunk.len() {
+                    on_progress(
+                        format!(
+                            "📥 [3/4] 正在获取第 {}-{} / {} 页原图（本批 {}/{}，总进度 {}%）...",
+                            start + 1,
+                            end,
+                            total,
+                            offset + 1,
+                            chunk.len(),
+                            base_pct
+                        ),
+                        false,
+                    )
+                    .await;
+                }
             }
 
-            let batch_result = translator.translate_batch(&batch_inputs, &previous_context).await?;
+            if batch_inputs.is_empty() {
+                continue;
+            }
+
+            on_progress(
+                format!(
+                    "🔄 [3/4] 正在翻译第 {}-{} / {} 页（总进度 {}%）...",
+                    start + 1,
+                    end,
+                    total,
+                    base_pct
+                ),
+                true,
+            )
+            .await;
+
+            let batch_result = {
+                let batch_started = Instant::now();
+                let batch_fut = translator.translate_batch(&batch_inputs, &previous_context);
+                tokio::pin!(batch_fut);
+                let mut batch_ticker = time::interval_at(
+                    time::Instant::now() + Duration::from_secs(15),
+                    Duration::from_secs(15),
+                );
+                loop {
+                    tokio::select! {
+                        res = &mut batch_fut => break res?,
+                        _ = batch_ticker.tick() => {
+                            on_progress(
+                                format!(
+                                    "🔄 [3/4] 正在翻译第 {}-{} / {} 页（本批已耗时 {} 秒，总进度 {}%）...",
+                                    start + 1,
+                                    end,
+                                    total,
+                                    batch_started.elapsed().as_secs(),
+                                    base_pct
+                                ),
+                                true,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            };
+
             if !batch_result.context_tail.is_empty() {
                 previous_context = batch_result.context_tail;
             }
@@ -189,8 +384,20 @@ impl ExloliUploader {
                 .map(|item| (item.index, item))
                 .collect::<HashMap<_, _>>();
 
-            for (offset, img) in chunk.iter().enumerate() {
-                let page_index = start + offset;
+            let after_pct = end * 100 / total;
+            on_progress(
+                format!(
+                    "☁️ [3/4] 正在上传第 {}-{} / {} 页结果图到对象存储（总进度 {}%）...",
+                    start + 1,
+                    end,
+                    total,
+                    after_pct
+                ),
+                true,
+            )
+            .await;
+
+            for (page_index, hash, cached_url, orig_ext) in active_meta {
                 let result = output_map
                     .remove(&page_index)
                     .ok_or_else(|| anyhow!("Modal 返回结果缺少第 {} 页", page_index + 1))?;
@@ -198,20 +405,46 @@ impl ExloliUploader {
                     let ext =
                         if result.extension.is_empty() { "jpg" } else { result.extension.as_str() };
                     let key = if prefix.is_empty() {
-                        format!("translated/{}/{}.{}", gallery.url.id(), img.hash, ext)
+                        format!("translated/{}/{}.{}", gallery.url.id(), hash, ext)
                     } else {
-                        format!("{}/{}/{}.{}", prefix, gallery.url.id(), img.hash, ext)
+                        format!("{}/{}/{}.{}", prefix, gallery.url.id(), hash, ext)
                     };
                     s3.upload(&key, &mut result.bytes.as_slice()).await?;
                     translated_urls.push(format!("https://{}/{}", self.config.s3.host, key));
                     translated_count += 1;
+                } else if let Some(url) = cached_url {
+                    translated_urls.push(url);
                 } else {
-                    translated_urls.push(img.url());
+                    // 未命中原图缓存且该页无气泡：直接上传原图结果到临时译图目录，不写数据库
+                    let ext = if result.extension.is_empty() {
+                        orig_ext.as_str()
+                    } else {
+                        result.extension.as_str()
+                    };
+                    let key = if prefix.is_empty() {
+                        format!("translated/{}/{}.{}", gallery.url.id(), hash, ext)
+                    } else {
+                        format!("{}/{}/{}.{}", prefix, gallery.url.id(), hash, ext)
+                    };
+                    s3.upload(&key, &mut result.bytes.as_slice()).await?;
+                    translated_urls.push(format!("https://{}/{}", self.config.s3.host, key));
                 }
             }
         }
 
-        on_progress("📝 翻译完成，正在生成 Telegraph 页面...".to_string()).await;
+        if translated_urls.is_empty() {
+            bail!("画廊中没有可发布的图片");
+        }
+
+        on_progress(
+            format!(
+                "📝 [4/4] 全部 {} 页处理完成（已译 {} 页），正在生成 Telegraph 页面...",
+                translated_urls.len(),
+                translated_count
+            ),
+            true,
+        )
+        .await;
         let title = format!("[ST自动翻译]{}", gallery.title_jp());
         let article = self.publish_telegraph_urls(&gallery, &translated_urls, &title).await?;
         Ok((gallery, article.url, translated_count))
@@ -328,21 +561,35 @@ impl ExloliUploader {
 }
 
 impl ExloliUploader {
-    /// 获取某个画廊里的所有图片，并且上传到 telegrpah，如果已经上传过的，会跳过上传
+    /// 获取某个画廊里的所有图片，并且上传到对象存储，如果已经上传过的，会跳过上传
     async fn upload_gallery_image(&self, gallery: &EhGallery) -> Result<()> {
+        self.upload_gallery_image_with_progress(gallery, None).await
+    }
+
+    async fn upload_gallery_image_with_progress(
+        &self,
+        gallery: &EhGallery,
+        progress_tx: Option<tokio::sync::mpsc::UnboundedSender<(usize, usize)>>,
+    ) -> Result<()> {
         // 扫描所有图片
         // 对于已经上传过的图片，不需要重复上传，只需要插入 PageEntity 记录即可
+        let total_pages = gallery.pages.len();
+        let mut cached_count = 0usize;
         let mut pages = vec![];
         for page in &gallery.pages {
             match ImageEntity::get_by_hash(page.hash()).await? {
                 Some(img) => {
                     // NOTE: 此处存在重复插入的可能，但是由于 PageEntity::create 使用 OR IGNORE，所以不影响
                     PageEntity::create(page.gallery_id(), page.page(), img.id).await?;
+                    cached_count += 1;
                 }
                 None => pages.push(page.clone()),
             }
         }
         info!("需要下载&上传 {} 张图片", pages.len());
+        if let Some(ref ptx) = progress_tx {
+            let _ = ptx.send((cached_count, total_pages));
+        }
 
         let concurrent = self.config.threads_num;
         let (tx, mut rx) = tokio::sync::mpsc::channel(concurrent * 2);
@@ -370,9 +617,15 @@ impl ExloliUploader {
             .build()?;
         let uploader = tokio::spawn(
             async move {
+                let mut done = cached_count;
                 while let Some((page, (fileindex, url))) = rx.recv().await {
-                    let suffix = url.split('.').last().unwrap_or("jpg");
-                    if suffix == "gif" {
+                    let suffix =
+                        url.split('?').next().unwrap_or(&url).rsplit('.').next().unwrap_or("jpg");
+                    if suffix.eq_ignore_ascii_case("gif") {
+                        done += 1;
+                        if let Some(ref ptx) = progress_tx {
+                            let _ = ptx.send((done, total_pages));
+                        }
                         continue;
                     }
                     let filename = format!("{}.{}", page.hash(), suffix);
@@ -383,6 +636,10 @@ impl ExloliUploader {
                     let url = format!("https://{}/{}", host, filename);
                     ImageEntity::create(fileindex, page.hash(), &url).await?;
                     PageEntity::create(page.gallery_id(), page.page(), fileindex).await?;
+                    done += 1;
+                    if let Some(ref ptx) = progress_tx {
+                        let _ = ptx.send((done, total_pages));
+                    }
                 }
                 Result::<()>::Ok(())
             }
