@@ -4,7 +4,6 @@ use anyhow::Result;
 use exloli_next::bot::start_dispatcher;
 use exloli_next::config::{Config, ProxyMode, Site, CHANNEL_ID};
 use exloli_next::ehentai::{EhClient, IgneousRefresher};
-use exloli_next::onebot::{start_onebot, OneBotHub};
 use exloli_next::tags::EhTagTransDB;
 use exloli_next::uploader::ExloliUploader;
 use teloxide::prelude::*;
@@ -32,15 +31,8 @@ async fn main() -> Result<()> {
         .throttle(Default::default())
         .parse_mode(ParseMode::Html)
         .cache_me();
-    let onebot = OneBotHub::new(config.onebot.clone(), trans.clone());
-    let uploader = ExloliUploader::new(
-        config.clone(),
-        ehentai.clone(),
-        bot.clone(),
-        trans.clone(),
-        onebot.clone(),
-    )
-    .await?;
+    let uploader =
+        ExloliUploader::new(config.clone(), ehentai.clone(), bot.clone(), trans.clone()).await?;
 
     // 启动 igneous 刷新任务（如果需要）
     let igneous_task = if config.exhentai.site == Site::Exhentai
@@ -84,18 +76,16 @@ async fn main() -> Result<()> {
         let uploader = uploader.clone();
         tokio::spawn(async move { uploader.start().await })
     };
-    let dispatcher_config = config.clone();
     let t2 = {
         let trans = trans.clone();
-        tokio::spawn(async move { start_dispatcher(dispatcher_config, uploader, bot, trans).await })
+        tokio::spawn(async move { start_dispatcher(config, uploader, bot, trans).await })
     };
     let t3 = tokio::spawn(async move { trans.start().await });
-    let t4 = tokio::spawn(async move { start_onebot(config.clone(), onebot).await });
 
     if let Some(igneous_task) = igneous_task {
-        tokio::try_join!(t1, t2, t3, t4, igneous_task)?;
+        tokio::try_join!(t1, t2, t3, igneous_task)?;
     } else {
-        tokio::try_join!(t1, t2, t3, t4)?;
+        tokio::try_join!(t1, t2, t3)?;
     }
 
     Ok(())

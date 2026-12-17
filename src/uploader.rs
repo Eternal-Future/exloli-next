@@ -20,7 +20,6 @@ use crate::database::{
     GalleryEntity, ImageEntity, MessageEntity, PageEntity, PollEntity, TelegraphEntity,
 };
 use crate::ehentai::{EhClient, EhGallery, EhGalleryUrl, GalleryInfo};
-use crate::onebot::OneBotHub;
 use crate::s3::S3Uploader;
 use crate::tags::EhTagTransDB;
 use crate::utils::pad_left;
@@ -32,7 +31,6 @@ pub struct ExloliUploader {
     bot: Bot,
     config: Config,
     trans: EhTagTransDB,
-    onebot: OneBotHub,
 }
 
 impl ExloliUploader {
@@ -41,14 +39,13 @@ impl ExloliUploader {
         ehentai: EhClient,
         bot: Bot,
         trans: EhTagTransDB,
-        onebot: OneBotHub,
     ) -> Result<Self> {
         let telegraph = Telegraph::new(&config.telegraph.author_name)
             .author_url(&config.telegraph.author_url)
             .access_token(&config.telegraph.access_token)
             .create()
             .await?;
-        Ok(Self { ehentai, config, telegraph, bot, trans, onebot })
+        Ok(Self { ehentai, config, telegraph, bot, trans })
     }
 
     /// 每隔 interval 分钟检查一次
@@ -117,10 +114,6 @@ impl ExloliUploader {
         MessageEntity::create(msg.id.0, gallery.url.id()).await?;
         TelegraphEntity::create(gallery.url.id(), &article.url).await?;
         GalleryEntity::create(&gallery).await?;
-
-        if let Err(err) = self.onebot.push_gallery(&gallery, &article.url).await {
-            error!("OneBot 推送失败: {}", err);
-        }
 
         Ok(())
     }
