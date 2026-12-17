@@ -6,17 +6,24 @@ use super::utils::CallbackData;
 use super::Bot;
 use crate::config::Config;
 
+pub async fn is_group_admin(bot: &Bot, cfg: &Config, user_id: UserId) -> bool {
+    bot.get_chat_member(cfg.telegram.group_id, user_id)
+        .await
+        .map(|member| {
+            matches!(member.kind, ChatMemberKind::Administrator(_) | ChatMemberKind::Owner(_))
+        })
+        .unwrap_or_default()
+}
+
 pub fn filter_admin_msg<Output>() -> Handler<'static, DependencyMap, Output, DpHandlerDescription>
 where
     Output: Send + Sync + 'static,
 {
     dptree::filter_async(|message: Message, bot: Bot, cfg: Config| async move {
-        bot.get_chat_member(cfg.telegram.group_id, message.from().unwrap().id)
-            .await
-            .map(|member| {
-                matches!(member.kind, ChatMemberKind::Administrator(_) | ChatMemberKind::Owner(_))
-            })
-            .unwrap_or_default()
+        match message.from() {
+            Some(user) => is_group_admin(&bot, &cfg, user.id).await,
+            None => false,
+        }
     })
 }
 

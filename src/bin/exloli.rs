@@ -5,6 +5,7 @@ use exloli_next::bot::start_dispatcher;
 use exloli_next::config::{Config, ProxyMode, Site, CHANNEL_ID};
 use exloli_next::ehentai::{EhClient, IgneousRefresher};
 use exloli_next::tags::EhTagTransDB;
+use exloli_next::translator::SaberTranslatorClient;
 use exloli_next::uploader::ExloliUploader;
 use teloxide::prelude::*;
 use teloxide::types::ParseMode;
@@ -27,6 +28,7 @@ async fn main() -> Result<()> {
 
     let trans = EhTagTransDB::new(&config.exhentai.trans_file);
     let ehentai = EhClient::new(&config.exhentai).await?;
+    let translator = SaberTranslatorClient::new(config.translator.clone())?;
     let bot = Bot::new(&config.telegram.token)
         .throttle(Default::default())
         .parse_mode(ParseMode::Html)
@@ -78,7 +80,9 @@ async fn main() -> Result<()> {
     };
     let t2 = {
         let trans = trans.clone();
-        tokio::spawn(async move { start_dispatcher(config, uploader, bot, trans).await })
+        tokio::spawn(
+            async move { start_dispatcher(config, uploader, bot, trans, translator).await },
+        )
     };
     let t3 = tokio::spawn(async move { trans.start().await });
 

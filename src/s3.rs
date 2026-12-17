@@ -22,14 +22,15 @@ impl S3Uploader {
         name: &str,
         reader: &mut R,
     ) -> Result<(), S3Error> {
-        let content_type = if name.ends_with(".jpg") {
+        let lower = name.to_ascii_lowercase();
+        let content_type = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
             "image/jpeg"
-        } else if name.ends_with(".png") {
+        } else if lower.ends_with(".png") {
             "image/png"
-        } else if name.ends_with(".webp") {
+        } else if lower.ends_with(".webp") {
             "image/webp"
         } else {
-            unreachable!()
+            "application/octet-stream"
         };
         self.bucket.put_object_stream_with_content_type(reader, name, content_type).await?;
         Ok(())

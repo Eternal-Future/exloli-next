@@ -13,6 +13,7 @@ use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::database::ChallengeView;
+use crate::ehentai::EhGallery;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CallbackData {
@@ -24,6 +25,10 @@ pub enum CallbackData {
     PrevPage(i32, i32, i32),
     /// 挑战 ID、画师名称
     Challenge(i64, String),
+    /// 管理员确认发布到频道
+    PublishChannel(i64),
+    /// 管理员取消发布到频道
+    CancelPublish(i64),
 }
 
 impl CallbackData {
@@ -33,6 +38,8 @@ impl CallbackData {
             Self::NextPage(a, b, c) => format!("> {} {} {}", a, b, c),
             Self::PrevPage(a, b, c) => format!("< {} {} {}", a, b, c),
             Self::Challenge(a, b) => format!("challenge {}:{}", a, b),
+            Self::PublishChannel(a) => format!("pub {}", a),
+            Self::CancelPublish(a) => format!("pubcancel {}", a),
         }
     }
 
@@ -57,6 +64,8 @@ impl CallbackData {
                 let (a, b) = data.split_once(':')?;
                 Some(Self::Challenge(a.parse().ok()?, b.to_string()))
             }
+            "pub" => Some(Self::PublishChannel(data.parse().ok()?)),
+            "pubcancel" => Some(Self::CancelPublish(data.parse().ok()?)),
             _ => None,
         }
     }
@@ -117,6 +126,39 @@ impl ChallengeLocker {
 
     /// 尝试获得一个答题机会
     pub fn get_challenge(&self, id: i64) -> Option<(i32, i32, String)> {
+        Some(self.0.remove(&id)?.1)
+    }
+}
+
+/// 管理员 /get 和 /translate 完成后待确认发布到频道的上下文
+#[derive(Debug, Clone)]
+pub struct PendingPublish {
+    pub gallery: EhGallery,
+    pub article_url: String,
+    pub title_prefix: Option<String>,
+    pub save_to_db: bool,
+    pub reply_html: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PublishLocker(Arc<DashMap<i64, PendingPublish>>);
+
+impl PublishLocker {
+    pub fn new() -> Self {
+        Self(Arc::new(Default::default()))
+    }
+
+    pub fn add(&self, pending: PendingPublish) -> i64 {
+        let key = rand::random::<i64>();
+        self.0.insert(key, pending);
+        key
+    }
+
+    pub fn restore(&self, id: i64, pending: PendingPublish) {
+        self.0.insert(id, pending);
+    }
+
+    pub fn take(&self, id: i64) -> Option<PendingPublish> {
         Some(self.0.remove(&id)?.1)
     }
 }

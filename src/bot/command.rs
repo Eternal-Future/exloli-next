@@ -24,6 +24,12 @@ pub enum AdminCommand {
 pub enum PublicCommand {
     #[command(description = "根据 E 站 URL 上传一个曾经上传过的画廊")]
     Upload(EhGalleryUrl),
+    #[command(description = "获取指定 E 站画廊并上传到对象存储转换为 Telegraph")]
+    Get(EhGalleryUrl),
+    #[command(
+        description = "通过 Modal Saber-Translator 翻译画廊并生成 Telegraph（链接可选，留空则取回复消息中的画廊链接）"
+    )]
+    Translate(String),
     #[command(description = "根据消息 URL 更新一个指定画廊")]
     Update(String),
     #[command(description = "根据 E 站 URL 查询一个指定画廊")]

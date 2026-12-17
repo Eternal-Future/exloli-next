@@ -77,3 +77,23 @@ access_key = "ak"
 secret_key = "sk"
 # 桶绑定的域名
 host = "example.com"
+
+[translator]
+# 是否启用 Modal Saber-Translator 自动翻译命令 (/translate)
+enabled = false
+# Modal 部署后生成的端点根地址（不含尾部斜杠）
+endpoint = "https://your-workspace--saber-translator-hq-saberhqservice-web.modal.run"
+# Modal 端点鉴权 Token（需与 Modal Secret 中的 SABER_API_TOKEN 一致）
+api_token = "change-me"
+# HQ 多图上下文每批翻译页数（建议 3~5）
+batch_size = 3
+# 目标语言
+target_language = "zh"
+# 输出图片格式: "jpeg" 或 "png"
+output_format = "jpeg"
+# Modal GPU 冷启动最大等待时间（秒）
+cold_start_timeout_secs = 300
+# 单批翻译请求超时时间（秒）
+request_timeout_secs = 300
+# 译文图片在 S3 中的目录前缀（避免覆盖原图）
+s3_prefix = "st"

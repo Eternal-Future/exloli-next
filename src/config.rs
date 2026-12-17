@@ -22,6 +22,8 @@ pub struct Config {
     pub telegraph: Telegraph,
     pub telegram: Telegram,
     pub s3: S3,
+    #[serde(default)]
+    pub translator: Translator,
 }
 
 /// 站点类型
@@ -162,6 +164,77 @@ pub struct S3 {
     pub secret_key: String,
     /// 公开访问连接
     pub host: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Translator {
+    /// 是否启用 Modal Saber-Translator 翻译功能
+    #[serde(default)]
+    pub enabled: bool,
+    /// Modal 部署生成的端点根 URL
+    #[serde(default)]
+    pub endpoint: String,
+    /// Modal 端点鉴权 Token（对应 SABER_API_TOKEN）
+    #[serde(default)]
+    pub api_token: String,
+    /// HQ 多图上下文每批发送页数
+    #[serde(default = "default_translator_batch_size")]
+    pub batch_size: usize,
+    /// 目标语言
+    #[serde(default = "default_translator_target_language")]
+    pub target_language: String,
+    /// 输出图片格式（jpeg / png）
+    #[serde(default = "default_translator_output_format")]
+    pub output_format: String,
+    /// Modal 冷启动最大等待秒数
+    #[serde(default = "default_translator_cold_start_timeout_secs")]
+    pub cold_start_timeout_secs: u64,
+    /// 单批翻译请求超时秒数
+    #[serde(default = "default_translator_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+    /// 译文图片上传到 S3 时的目录前缀
+    #[serde(default = "default_translator_s3_prefix")]
+    pub s3_prefix: String,
+}
+
+impl Default for Translator {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            api_token: String::new(),
+            batch_size: default_translator_batch_size(),
+            target_language: default_translator_target_language(),
+            output_format: default_translator_output_format(),
+            cold_start_timeout_secs: default_translator_cold_start_timeout_secs(),
+            request_timeout_secs: default_translator_request_timeout_secs(),
+            s3_prefix: default_translator_s3_prefix(),
+        }
+    }
+}
+
+fn default_translator_batch_size() -> usize {
+    3
+}
+
+fn default_translator_target_language() -> String {
+    "zh".to_string()
+}
+
+fn default_translator_output_format() -> String {
+    "jpeg".to_string()
+}
+
+fn default_translator_cold_start_timeout_secs() -> u64 {
+    300
+}
+
+fn default_translator_request_timeout_secs() -> u64 {
+    300
+}
+
+fn default_translator_s3_prefix() -> String {
+    "st".to_string()
 }
 
 impl Config {

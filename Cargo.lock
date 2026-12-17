@@ -840,6 +840,7 @@ dependencies = [
  "anyhow",
  "aws-creds",
  "aws-region",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "cron",

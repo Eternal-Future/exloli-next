@@ -2,23 +2,28 @@ use anyhow::{Context, Result};
 use teloxide::dispatching::DpHandlerDescription;
 use teloxide::dptree::case;
 use teloxide::prelude::*;
+use teloxide::types::InlineKeyboardMarkup;
 use teloxide::utils::html::{link, user_mention};
 use tracing::info;
 
 use super::utils::gallery_preview_url;
+use crate::bot::filter::is_group_admin;
 use crate::bot::handlers::{cmd_best_keyboard, cmd_best_text, poll_keyboard};
-use crate::bot::utils::{CallbackData, ChallengeLocker, RateLimiter};
+use crate::bot::utils::{CallbackData, ChallengeLocker, PublishLocker, RateLimiter};
 use crate::bot::Bot;
 use crate::config::Config;
 use crate::database::{ChallengeHistory, GalleryEntity, PollEntity, VoteEntity};
 use crate::ehentai::GalleryInfo;
 use crate::tags::EhTagTransDB;
+use crate::uploader::ExloliUploader;
 
 pub fn callback_query_handler() -> Handler<'static, DependencyMap, Result<()>, DpHandlerDescription>
 {
     dptree::entry()
         .branch(case![CallbackData::VoteForPoll(poll, option)].endpoint(callback_vote_for_poll))
         .branch(case![CallbackData::Challenge(id, artist)].endpoint(callback_challenge))
+        .branch(case![CallbackData::PublishChannel(id)].endpoint(callback_publish_channel))
+        .branch(case![CallbackData::CancelPublish(id)].endpoint(callback_cancel_publish))
         .endpoint(callback_change_page)
 }
 
@@ -120,5 +125,85 @@ async fn callback_change_page(
             .await?;
     }
 
+    Ok(())
+}
+
+async fn callback_publish_channel(
+    bot: Bot,
+    query: CallbackQuery,
+    cfg: Config,
+    uploader: ExloliUploader,
+    publish_locker: PublishLocker,
+    id: i64,
+) -> Result<()> {
+    if !is_group_admin(&bot, &cfg, query.from.id).await {
+        bot.answer_callback_query(query.id).text("仅管理员可以发布到频道").show_alert(true).await?;
+        return Ok(());
+    }
+
+    let Some(pending) = publish_locker.take(id) else {
+        bot.answer_callback_query(query.id).text("该发布请求已处理或已过期").await?;
+        if let Some(message) = query.message {
+            let _ = bot
+                .edit_message_reply_markup(message.chat.id, message.id)
+                .reply_markup(InlineKeyboardMarkup::default())
+                .await;
+        }
+        return Ok(());
+    };
+
+    info!("{}: 确认发布画廊 {} 到频道", query.from.id, pending.gallery.url);
+
+    match uploader
+        .publish_to_channel(
+            &pending.gallery,
+            &pending.article_url,
+            pending.title_prefix.as_deref(),
+            pending.save_to_db,
+        )
+        .await
+    {
+        Ok(_) => {
+            if let Some(message) = query.message {
+                let updated_text = format!("{}\n\n✅ 已发布到频道", pending.reply_html);
+                let _ = bot
+                    .edit_message_text(message.chat.id, message.id, updated_text)
+                    .reply_markup(InlineKeyboardMarkup::default())
+                    .await;
+            }
+            bot.answer_callback_query(query.id).text("已发布到频道").await?;
+        }
+        Err(err) => {
+            publish_locker.restore(id, pending);
+            bot.answer_callback_query(query.id)
+                .text(format!("发布失败：{}", err))
+                .show_alert(true)
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn callback_cancel_publish(
+    bot: Bot,
+    query: CallbackQuery,
+    cfg: Config,
+    publish_locker: PublishLocker,
+    id: i64,
+) -> Result<()> {
+    if !is_group_admin(&bot, &cfg, query.from.id).await {
+        bot.answer_callback_query(query.id).text("仅管理员可操作").show_alert(true).await?;
+        return Ok(());
+    }
+
+    publish_locker.take(id);
+    if let Some(message) = query.message {
+        let _ = bot
+            .edit_message_reply_markup(message.chat.id, message.id)
+            .reply_markup(InlineKeyboardMarkup::default())
+            .await;
+    }
+    bot.answer_callback_query(query.id).text("已取消发布到频道").await?;
     Ok(())
 }

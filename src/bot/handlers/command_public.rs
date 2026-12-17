@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{anyhow, Context, Result};
 use rand::prelude::*;
 use reqwest::Url;
@@ -6,20 +8,24 @@ use teloxide::dptree::case;
 use teloxide::prelude::*;
 use teloxide::types::InputFile;
 use teloxide::utils::command::BotCommands;
-use teloxide::utils::html::escape;
-use tracing::info;
+use teloxide::utils::html::{code_inline, escape};
+use tokio::sync::Mutex;
+use tracing::{info, warn};
 
 use crate::bot::command::{AdminCommand, PublicCommand};
+use crate::bot::filter::is_group_admin;
 use crate::bot::handlers::{
     cmd_best_keyboard, cmd_best_text, cmd_challenge_keyboard, gallery_preview_url,
+    publish_confirm_keyboard, resolve_gallery_url_from_reply,
 };
 use crate::bot::scheduler::Scheduler;
-use crate::bot::utils::{ChallengeLocker, ChallengeProvider};
+use crate::bot::utils::{ChallengeLocker, ChallengeProvider, PendingPublish, PublishLocker};
 use crate::bot::Bot;
 use crate::config::Config;
 use crate::database::{GalleryEntity, MessageEntity, PollEntity};
 use crate::ehentai::{EhGalleryUrl, GalleryInfo};
 use crate::tags::EhTagTransDB;
+use crate::translator::SaberTranslatorClient;
 use crate::uploader::ExloliUploader;
 use crate::{reply_to, try_with_reply};
 
@@ -33,6 +39,8 @@ pub fn public_command_handler(
         .branch(case![PublicCommand::Best(from, to)].endpoint(cmd_best))
         .branch(case![PublicCommand::Challenge].endpoint(cmd_challenge))
         .branch(case![PublicCommand::Upload(gallery)].endpoint(cmd_upload))
+        .branch(case![PublicCommand::Get(gallery)].endpoint(cmd_get))
+        .branch(case![PublicCommand::Translate(url)].endpoint(cmd_translate))
         .branch(case![PublicCommand::Help].endpoint(cmd_help))
 }
 
@@ -57,6 +65,173 @@ async fn cmd_upload(
     } else {
         try_with_reply!(bot, msg, uploader.try_upload(&gallery, true).await);
     }
+    Ok(())
+}
+
+async fn cmd_get(
+    bot: Bot,
+    msg: Message,
+    cfg: Config,
+    uploader: ExloliUploader,
+    publish_locker: PublishLocker,
+    gallery: EhGalleryUrl,
+) -> Result<()> {
+    let user_id = msg.from().context("无法获取发送者信息")?.id;
+    info!("{}: /get {}", user_id, gallery);
+
+    let reply = reply_to!(bot, msg, "⏳ 正在获取画廊并上传到对象存储，生成 Telegraph 中……").await?;
+
+    match uploader.fetch_and_publish_telegraph(&gallery).await {
+        Ok((eh_gallery, article_url)) => {
+            let text =
+                uploader.create_message_text_with_prefix(&eh_gallery, &article_url, None).await?;
+            if is_group_admin(&bot, &cfg, user_id).await {
+                let publish_id = publish_locker.add(PendingPublish {
+                    gallery: eh_gallery,
+                    article_url,
+                    title_prefix: None,
+                    save_to_db: true,
+                    reply_html: text.clone(),
+                });
+                let keyboard = publish_confirm_keyboard(publish_id);
+                bot.edit_message_text(msg.chat.id, reply.id, text).reply_markup(keyboard).await?;
+            } else {
+                bot.edit_message_text(msg.chat.id, reply.id, text).await?;
+            }
+        }
+        Err(err) => {
+            bot.edit_message_text(
+                msg.chat.id,
+                reply.id,
+                format!("❌ 获取失败：{}", escape(&err.to_string())),
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn cmd_translate(
+    bot: Bot,
+    msg: Message,
+    cfg: Config,
+    uploader: ExloliUploader,
+    translator: SaberTranslatorClient,
+    publish_locker: PublishLocker,
+    url: String,
+) -> Result<()> {
+    let user_id = msg.from().context("无法获取发送者信息")?.id;
+    info!("{}: /translate {}", user_id, url);
+
+    if !translator.is_enabled() {
+        reply_to!(bot, msg, "翻译服务未启用，请在 config.toml 的 [translator] 中配置 Modal 端点")
+            .await?;
+        return Ok(());
+    }
+
+    let trimmed = url.trim();
+    let gallery_url = if !trimmed.is_empty() {
+        match trimmed.parse::<EhGalleryUrl>() {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                reply_to!(bot, msg, "画廊链接格式无效，请提供有效的 E-Hentai / ExHentai 画廊链接")
+                    .await?;
+                return Ok(());
+            }
+        }
+    } else {
+        match msg.reply_to_message() {
+            Some(replied) => match resolve_gallery_url_from_reply(replied).await? {
+                Some(parsed) => parsed,
+                None => {
+                    reply_to!(
+                        bot,
+                        msg,
+                        "未能从回复的消息中找到 E 站画廊链接，请直接附带链接或回复包含画廊链接的频道消息"
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            },
+            None => {
+                reply_to!(
+                    bot,
+                    msg,
+                    "请提供 E 站画廊链接，或在群组中回复频道消息后再使用 /translate"
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    };
+
+    let status_msg = reply_to!(bot, msg, "⏳ 正在准备 Saber-Translator 翻译任务……").await?;
+    let last_status = Arc::new(Mutex::new(String::new()));
+
+    let bot_for_progress = bot.clone();
+    let chat_id = msg.chat.id;
+    let status_msg_id = status_msg.id;
+    let last_status_for_progress = last_status.clone();
+
+    let result = uploader
+        .translate_and_publish_telegraph(&gallery_url, &translator, move |status| {
+            let bot = bot_for_progress.clone();
+            let last_status = last_status_for_progress.clone();
+            async move {
+                let mut guard = last_status.lock().await;
+                if *guard == status {
+                    return;
+                }
+                *guard = status.clone();
+                drop(guard);
+                if let Err(err) =
+                    bot.edit_message_text(chat_id, status_msg_id, escape(&status)).await
+                {
+                    warn!("更新翻译进度消息失败: {}", err);
+                }
+            }
+        })
+        .await;
+
+    match result {
+        Ok((eh_gallery, article_url, translated_count)) => {
+            let mut text = uploader
+                .create_message_text_with_prefix(&eh_gallery, &article_url, Some("[ST自动翻译]"))
+                .await?;
+            text.push_str(&format!(
+                "\n{}: {}/{} 页",
+                code_inline("已译页数"),
+                translated_count,
+                eh_gallery.pages.len()
+            ));
+
+            if is_group_admin(&bot, &cfg, user_id).await {
+                let publish_id = publish_locker.add(PendingPublish {
+                    gallery: eh_gallery,
+                    article_url,
+                    title_prefix: Some("[ST自动翻译]".to_string()),
+                    save_to_db: false,
+                    reply_html: text.clone(),
+                });
+                let keyboard = publish_confirm_keyboard(publish_id);
+                bot.edit_message_text(msg.chat.id, status_msg.id, text)
+                    .reply_markup(keyboard)
+                    .await?;
+            } else {
+                bot.edit_message_text(msg.chat.id, status_msg.id, text).await?;
+            }
+        }
+        Err(err) => {
+            bot.edit_message_text(
+                msg.chat.id,
+                status_msg.id,
+                format!("❌ 翻译失败：{}", escape(&err.to_string())),
+            )
+            .await?;
+        }
+    }
+
     Ok(())
 }
 

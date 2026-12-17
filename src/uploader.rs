@@ -1,4 +1,6 @@
 use std::backtrace::Backtrace;
+use std::collections::HashMap;
+use std::future::Future;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -9,7 +11,7 @@ use reqwest::{Client, StatusCode};
 use telegraph_rs::{html_to_node, Telegraph};
 use teloxide::prelude::*;
 use teloxide::types::MessageId;
-use teloxide::utils::html::{code_inline, link};
+use teloxide::utils::html::{code_inline, escape, link};
 use tokio::task::JoinHandle;
 use tokio::time;
 use tracing::{debug, error, info, Instrument};
@@ -22,6 +24,7 @@ use crate::database::{
 use crate::ehentai::{EhClient, EhGallery, EhGalleryUrl, GalleryInfo};
 use crate::s3::S3Uploader;
 use crate::tags::EhTagTransDB;
+use crate::translator::{BatchPageInput, SaberTranslatorClient};
 use crate::utils::pad_left;
 
 #[derive(Debug, Clone)]
@@ -94,28 +97,162 @@ impl ExloliUploader {
         // 上传图片、发布文章
         self.upload_gallery_image(&gallery).await?;
         let article = self.publish_telegraph_article(&gallery).await?;
-        // 发送消息
-        let text = self.create_message_text(&gallery, &article.url).await?;
-        // FIXME: 此处没有考虑到父画廊没有上传，但是父父画廊上传过的情况
-        // 不过一般情况下画廊应该不会那么短时间内更新多次
-        let msg = if let Some(parent) = &gallery.parent {
-            if let Some(pmsg) = MessageEntity::get_by_gallery(parent.id()).await? {
-                self.bot
-                    .send_message(self.config.telegram.channel_id.clone(), text)
-                    .reply_to_message_id(MessageId(pmsg.id))
-                    .await?
-            } else {
-                self.bot.send_message(self.config.telegram.channel_id.clone(), text).await?
+        self.publish_to_channel(&gallery, &article.url, None, true).await?;
+
+        Ok(())
+    }
+
+    /// 获取画廊、上传图片到对象存储并发布 Telegraph（不自动发到频道）
+    #[tracing::instrument(skip(self))]
+    pub async fn fetch_and_publish_telegraph(
+        &self,
+        gallery_url: &EhGalleryUrl,
+    ) -> Result<(EhGallery, String)> {
+        let gallery = self.ehentai.get_gallery(gallery_url).await?;
+        self.upload_gallery_image(&gallery).await?;
+        let article = self.publish_telegraph_article(&gallery).await?;
+        Ok((gallery, article.url))
+    }
+
+    /// 获取画廊并通过 Modal Saber-Translator (HQ) 翻译，上传译图到对象存储并发布新的 Telegraph
+    #[tracing::instrument(skip(self, translator, on_progress))]
+    pub async fn translate_and_publish_telegraph<F, Fut>(
+        &self,
+        gallery_url: &EhGalleryUrl,
+        translator: &SaberTranslatorClient,
+        mut on_progress: F,
+    ) -> Result<(EhGallery, String, usize)>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        on_progress("⏳ 正在唤醒 Modal 翻译服务（冷启动可能需要 1~3 分钟）...".to_string()).await;
+        let wake = translator.wake_up().await?;
+        on_progress(format!(
+            "✅ Modal 服务已就绪（{}，耗时 {} 秒），正在获取画廊信息...",
+            wake.gpu, wake.elapsed_secs
+        ))
+        .await;
+
+        let gallery = self.ehentai.get_gallery(gallery_url).await?;
+        on_progress(format!("📥 正在同步画廊原图到对象存储（共 {} 页）...", gallery.pages.len()))
+            .await;
+        self.upload_gallery_image(&gallery).await?;
+
+        let source_images = ImageEntity::get_by_gallery_id(gallery.url.id()).await?;
+        if source_images.is_empty() {
+            bail!("画廊中没有可翻译的图片");
+        }
+
+        let total = source_images.len();
+        let batch_size = translator.batch_size();
+        let prefix = translator.s3_prefix();
+        let s3 = S3Uploader::new(&self.config.s3)?;
+        let http = Client::builder()
+            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(30))
+            .build()?;
+
+        let mut translated_urls = Vec::with_capacity(total);
+        let mut translated_count = 0usize;
+
+        for (chunk_idx, chunk) in source_images.chunks(batch_size).enumerate() {
+            let start = chunk_idx * batch_size;
+            let end = (start + chunk.len()).min(total);
+            on_progress(format!(
+                "🔄 正在使用 Saber-Translator HQ 翻译第 {}-{} / {} 页...",
+                start + 1,
+                end,
+                total
+            ))
+            .await;
+
+            let mut batch_inputs = Vec::with_capacity(chunk.len());
+            for (offset, img) in chunk.iter().enumerate() {
+                let bytes =
+                    http.get(img.url()).send().await?.error_for_status()?.bytes().await?.to_vec();
+                batch_inputs.push(BatchPageInput {
+                    index: start + offset,
+                    filename: format!("{}.jpg", img.hash),
+                    bytes,
+                });
             }
+
+            let outputs = translator.translate_batch(&batch_inputs).await?;
+            let mut output_map =
+                outputs.into_iter().map(|item| (item.index, item)).collect::<HashMap<_, _>>();
+
+            for (offset, img) in chunk.iter().enumerate() {
+                let page_index = start + offset;
+                let result = output_map
+                    .remove(&page_index)
+                    .ok_or_else(|| anyhow!("Modal 返回结果缺少第 {} 页", page_index + 1))?;
+                if result.translated {
+                    let ext =
+                        if result.extension.is_empty() { "jpg" } else { result.extension.as_str() };
+                    let key = if prefix.is_empty() {
+                        format!("translated/{}/{}.{}", gallery.url.id(), img.hash, ext)
+                    } else {
+                        format!("{}/{}/{}.{}", prefix, gallery.url.id(), img.hash, ext)
+                    };
+                    s3.upload(&key, &mut result.bytes.as_slice()).await?;
+                    translated_urls.push(format!("https://{}/{}", self.config.s3.host, key));
+                    translated_count += 1;
+                } else {
+                    translated_urls.push(img.url());
+                }
+            }
+        }
+
+        on_progress("📝 翻译完成，正在生成 Telegraph 页面...".to_string()).await;
+        let title = format!("[ST自动翻译]{}", gallery.title_jp());
+        let article = self.publish_telegraph_urls(&gallery, &translated_urls, &title).await?;
+        Ok((gallery, article.url, translated_count))
+    }
+
+    /// 将指定画廊和 Telegraph 链接发布到 Telegram 频道
+    #[tracing::instrument(skip(self, gallery))]
+    pub async fn publish_to_channel(
+        &self,
+        gallery: &EhGallery,
+        article_url: &str,
+        title_prefix: Option<&str>,
+        save_to_db: bool,
+    ) -> Result<Message> {
+        let text = self.create_message_text_with_prefix(gallery, article_url, title_prefix).await?;
+        // 翻译版优先回复原画廊频道消息；原版则回复父画廊频道消息
+        let reply_msg_id = if title_prefix.is_some() {
+            match MessageEntity::get_by_gallery(gallery.url.id()).await? {
+                Some(orig) => Some(orig.id),
+                None => match &gallery.parent {
+                    Some(parent) => {
+                        MessageEntity::get_by_gallery(parent.id()).await?.map(|pmsg| pmsg.id)
+                    }
+                    None => None,
+                },
+            }
+        } else if let Some(parent) = &gallery.parent {
+            MessageEntity::get_by_gallery(parent.id()).await?.map(|pmsg| pmsg.id)
+        } else {
+            None
+        };
+
+        let msg = if let Some(reply_id) = reply_msg_id {
+            self.bot
+                .send_message(self.config.telegram.channel_id.clone(), text)
+                .reply_to_message_id(MessageId(reply_id))
+                .await?
         } else {
             self.bot.send_message(self.config.telegram.channel_id.clone(), text).await?
         };
-        // 数据入库
-        MessageEntity::create(msg.id.0, gallery.url.id()).await?;
-        TelegraphEntity::create(gallery.url.id(), &article.url).await?;
-        GalleryEntity::create(&gallery).await?;
 
-        Ok(())
+        if save_to_db {
+            MessageEntity::create(msg.id.0, gallery.url.id()).await?;
+            TelegraphEntity::create(gallery.url.id(), article_url).await?;
+            GalleryEntity::create(gallery).await?;
+        }
+
+        Ok(msg)
     }
 
     /// 检查指定画廊是否有更新，比如标题、标签
@@ -257,27 +394,39 @@ impl ExloliUploader {
         &self,
         gallery: &T,
     ) -> Result<telegraph_rs::Page> {
-        let images = ImageEntity::get_by_gallery_id(gallery.url().id()).await?;
+        let images = ImageEntity::get_by_gallery_id(gallery.url().id())
+            .await?
+            .into_iter()
+            .map(|img| img.url())
+            .collect::<Vec<_>>();
         let title = gallery.title_jp();
+        self.publish_telegraph_urls(gallery, &images, &title).await
+    }
 
+    async fn publish_telegraph_urls<T: GalleryInfo>(
+        &self,
+        gallery: &T,
+        image_urls: &[String],
+        title: &str,
+    ) -> Result<telegraph_rs::Page> {
         const MAX_IMAGES_PER_PAGE: usize = 200;
 
-        if images.len() <= MAX_IMAGES_PER_PAGE {
+        if image_urls.len() <= MAX_IMAGES_PER_PAGE {
             // 图片数量不多，单页发布
             let mut html = String::new();
-            if gallery.cover() != 0 && gallery.cover() < images.len() {
-                html.push_str(&format!(r#"<img src="{}">"#, images[gallery.cover()].url()))
+            if gallery.cover() != 0 && gallery.cover() < image_urls.len() {
+                html.push_str(&format!(r#"<img src="{}">"#, image_urls[gallery.cover()]))
             }
-            for img in &images {
-                html.push_str(&format!(r#"<img src="{}">"#, img.url()));
+            for url in image_urls {
+                html.push_str(&format!(r#"<img src="{}">"#, url));
             }
             html.push_str(&format!("<p>图片总数：{}</p>", gallery.pages()));
 
             let node = html_to_node(&html);
-            Ok(self.telegraph.create_page(&title, &node, false).await?)
+            Ok(self.telegraph.create_page(title, &node, false).await?)
         } else {
             // 图片数量过多，分页发布
-            let chunks: Vec<&[ImageEntity]> = images.chunks(MAX_IMAGES_PER_PAGE).collect();
+            let chunks: Vec<&[String]> = image_urls.chunks(MAX_IMAGES_PER_PAGE).collect();
             let total_parts = chunks.len();
             let mut pages: Vec<telegraph_rs::Page> = Vec::new();
 
@@ -287,13 +436,13 @@ impl ExloliUploader {
                 let mut html = String::new();
 
                 // 首页添加封面
-                if i == 0 && gallery.cover() != 0 && gallery.cover() < images.len() {
-                    html.push_str(&format!(r#"<img src="{}">"#, images[gallery.cover()].url()));
+                if i == 0 && gallery.cover() != 0 && gallery.cover() < image_urls.len() {
+                    html.push_str(&format!(r#"<img src="{}">"#, image_urls[gallery.cover()]));
                 }
 
                 // 添加本批次的图片
-                for img in *chunk {
-                    html.push_str(&format!(r#"<img src="{}">"#, img.url()));
+                for url in *chunk {
+                    html.push_str(&format!(r#"<img src="{}">"#, url));
                 }
 
                 // 页面底部添加导航信息
@@ -326,6 +475,16 @@ impl ExloliUploader {
         gallery: &T,
         article: &str,
     ) -> Result<String> {
+        self.create_message_text_with_prefix(gallery, article, None).await
+    }
+
+    /// 为画廊生成一条可供发送的 telegram 消息正文（支持可选标题前缀）
+    pub async fn create_message_text_with_prefix<T: GalleryInfo>(
+        &self,
+        gallery: &T,
+        article: &str,
+        title_prefix: Option<&str>,
+    ) -> Result<String> {
         // 首先，将 tag 翻译
         // 并整理成 namespace: #tag1 #tag2 #tag3 的格式
         let re = Regex::new("[-/· ]").unwrap();
@@ -340,9 +499,15 @@ impl ExloliUploader {
             text.push_str(&format!("{}: {}\n", code_inline(&pad_left(&ns, 6)), tag))
         }
 
-        text.push_str(
-            &format!("{}: {}\n", code_inline("  预览"), link(article, &gallery.title()),),
-        );
+        let display_title = match title_prefix {
+            Some(prefix) => format!("{}{}", prefix, gallery.title()),
+            None => gallery.title(),
+        };
+        text.push_str(&format!(
+            "{}: {}\n",
+            code_inline("  预览"),
+            link(article, &escape(&display_title)),
+        ));
         text.push_str(&format!("{}: {}", code_inline("原始地址"), gallery.url().url()));
 
         Ok(text)

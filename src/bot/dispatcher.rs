@@ -4,11 +4,12 @@ use teloxide::prelude::*;
 
 use super::filter::{filter_callbackdata, filter_channel_msg};
 use super::handlers::*;
-use super::utils::{ChallengeLocker, ChallengeProvider, RateLimiter};
+use super::utils::{ChallengeLocker, ChallengeProvider, PublishLocker, RateLimiter};
 use super::Bot;
 use crate::bot::scheduler::Scheduler;
 use crate::config::Config;
 use crate::tags::EhTagTransDB;
+use crate::translator::SaberTranslatorClient;
 use crate::uploader::ExloliUploader;
 
 pub async fn start_dispatcher(
@@ -16,6 +17,7 @@ pub async fn start_dispatcher(
     ehentai: ExloliUploader,
     bot: Bot,
     trans: EhTagTransDB,
+    translator: SaberTranslatorClient,
 ) {
     let handler = dptree::entry()
         .branch(
@@ -36,6 +38,8 @@ pub async fn start_dispatcher(
 
     let challenge_locker = ChallengeLocker::new();
 
+    let publish_locker = PublishLocker::new();
+
     let challenge_provider = ChallengeProvider::new();
 
     let scheduler = Scheduler::new(bot.clone());
@@ -46,7 +50,9 @@ pub async fn start_dispatcher(
             config,
             rate_limiter,
             trans,
+            translator,
             challenge_locker,
+            publish_locker,
             scheduler,
             challenge_provider
         ])
